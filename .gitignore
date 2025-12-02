@@ -1,0 +1,21 @@
+# Mặc định: ignore TẤT CẢ
+*
+
+# Nhưng KHÔNG ignore thư mục (cho phép đi vào thư mục con)
+!*/
+
+# Chỉ giữ những thứ mình muốn
+!configs/
+!configs/**
+
+!scripts/
+!scripts/**
+
+!src/
+!src/**
+
+!Data_understanding.ipynb
+
+# Giữ lại file git quan trọng
+!.gitignore
+!README.md
