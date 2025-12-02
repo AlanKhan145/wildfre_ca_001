@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 """
-Global config cho Wildfire – Ft-Transformer + Transformer-CA (version 12).
+Global config cho Wildfire – Ft-Transformer + Transformer-CA (version 13).
 
 Dùng chung cho:
     - src/data/*
@@ -33,12 +33,12 @@ PREP_ROOT = DATA_ROOT / "prepared"           # chỗ để CSV, patch_index, env
 # ==============================
 #  PHIÊN BẢN / EXP
 # ==============================
-VERSION  = "v12"
-# Tên experiment dựa trên VERSION: v12 -> exp12
-EXP_NAME = f"exp{VERSION.lstrip('v')}"       # "exp12"
+VERSION  = "v13"
+# Tên experiment dựa trên VERSION: v13 -> exp13
+EXP_NAME = f"exp{VERSION.lstrip('v')}"       # "exp13"
 
 # TẤT CẢ output (model, log, hình, json, ...) của Ft / CA
-# sẽ nằm dưới: PROJECT_ROOT / outputs / exp12
+# sẽ nằm dưới: PROJECT_ROOT / outputs / exp13
 OUT_ROOT    = PROJECT_ROOT / "outputs/ca_transformer_by_cluster" / EXP_NAME
 MODELS_ROOT = OUT_ROOT / "checkpoints"
 LOG_ROOT    = OUT_ROOT / "logs"
@@ -82,8 +82,8 @@ N_BANDS    = 23        # số kênh input (22 bands + 1 band active_fire)
 BAND_FIRE  = 22        # band active_fire
 
 # Sampling / patch index
-NEG_PER_POS_PATCH     = None   # nếu muốn undersample neg, set float, ví dụ 3.0
-MAX_PATCH_PER_CLUSTER = None   # nếu muốn giới hạn tổng patch/cluster
+NEG_PER_POS_PATCH     = 5.0         # nếu muốn undersample neg, set float, ví dụ 3.0
+MAX_PATCH_PER_CLUSTER = 300_000     # nếu muốn giới hạn tổng patch/cluster
 
 # DataLoader
 BATCH_SIZE  = 64
@@ -112,7 +112,7 @@ CA_PARAM_RANGES = {
 }
 
 # WandB (nếu dùng)
-WANDB_PROJECT = "wildfire_ca_clusters_v12"
+WANDB_PROJECT = "wildfire_ca_clusters_v13"
 WANDB_ENTITY  = None
 WANDB_MODE    = os.getenv("WANDB_MODE", "disabled")  # "online" / "offline" / "disabled"
 

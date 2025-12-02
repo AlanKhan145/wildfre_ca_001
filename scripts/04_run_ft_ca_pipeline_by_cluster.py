@@ -10,7 +10,7 @@ Chạy pipeline Ft-Transformer + CA theo CỤM, dựa trên CLUSTER_SPLIT_CSV.
 - Mặc định chỉ chạy cho các cụm có split == "train".
 - Với mỗi cụm:
     1) python scripts/02_train_ft.py --cluster-id CID
-    2) python scripts/03_run_ca.py   --cluster-id CID
+    2) python scripts/03_run_ca.py   --cluster-id CID --n-trials 100
 
 Có thể giới hạn:
     - --split train/test/all
@@ -116,8 +116,11 @@ def main() -> None:
 
     for cid in cluster_ids:
         logger.info("----------------------------------------")
-        logger.info(">>> BẮT ĐẦU CLUSTER %d (split=%s)", cid,
-                    df_clusters.loc[df_clusters["cluster_id"] == cid, "split"].iloc[0])
+        logger.info(
+            ">>> BẮT ĐẦU CLUSTER %d (split=%s)",
+            cid,
+            df_clusters.loc[df_clusters["cluster_id"] == cid, "split"].iloc[0],
+        )
 
         # 1) Train Ft cho cụm
         cmd_ft = [
@@ -146,12 +149,14 @@ def main() -> None:
                 )
                 continue
 
-        # 2) Chạy CA cho cụm
+        # 2) Chạy CA cho cụm (n_trials = 100)
         cmd_ca = [
             sys.executable,
             str(script_run_ca),
             "--cluster-id",
             str(cid),
+            "--n-trials",
+            "100",
         ]
         logger.info("Lệnh chạy CA: %s", " ".join(cmd_ca))
 

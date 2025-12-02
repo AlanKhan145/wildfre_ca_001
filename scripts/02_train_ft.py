@@ -12,7 +12,7 @@ import torch
 from torch.utils.data import DataLoader
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import ReduceLROnPlateau
-from sklearn.model_selection import train_test_split  # dùng khi không có _test.csv
+from sklearn.model_selection import train_test_split
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.append(str(PROJECT_ROOT))
@@ -28,7 +28,9 @@ from configs.config import (  # noqa: E402
     FT_LR,
     FT_WEIGHT_DECAY,
     N_BANDS,
-    CLUSTER_SPLIT_CSV,   # <== thêm
+    CLUSTER_SPLIT_CSV,
+    NEG_PER_POS_PATCH,
+    MAX_PATCH_PER_CLUSTER,
     seed_everything,
 )
 from src.data.dataset import WildfirePatchDataset  # noqa: E402
@@ -61,6 +63,69 @@ def parse_args() -> argparse.Namespace:
 
 
 # ============================================================
+#  HELPER: CÂN BẰNG POS/NEG (KHÔNG GIỚI HẠN SIZE Ở ĐÂY)
+# ============================================================
+
+def _balance_pos_neg(
+    df: pd.DataFrame,
+    seed: int,
+    logger,
+    split_name: str = "train",
+) -> pd.DataFrame:
+    """
+    - Giữ toàn bộ patch dương (label=1).
+    - Undersample patch âm (label=0) theo NEG_PER_POS_PATCH (nếu được set).
+    - KHÔNG giới hạn tổng số patch ở đây (giới hạn đã làm trên df_full trước khi 80/20).
+    """
+    orig_n = len(df)
+
+    if "label" not in df.columns:
+        logger.warning(
+            "[%s] Không có cột 'label' trong patch_index, bỏ qua cân bằng pos/neg.",
+            split_name,
+        )
+        df_bal = df
+    else:
+        pos = df[df["label"] == 1]
+        neg = df[df["label"] == 0]
+
+        n_pos = len(pos)
+        n_neg = len(neg)
+
+        if n_pos == 0:
+            logger.warning(
+                "[%s] Không có patch dương (label=1). Giữ nguyên toàn bộ %d patch.",
+                split_name,
+                orig_n,
+            )
+            df_bal = df
+        else:
+            if NEG_PER_POS_PATCH is not None:
+                max_neg = int(NEG_PER_POS_PATCH * n_pos)
+                if n_neg > max_neg:
+                    logger.info(
+                        "[%s] Undersample neg: n_pos=%d, n_neg=%d -> max_neg=%d (ratio=%.1f)",
+                        split_name,
+                        n_pos,
+                        n_neg,
+                        max_neg,
+                        NEG_PER_POS_PATCH,
+                    )
+                    neg = neg.sample(n=max_neg, random_state=seed)
+            df_bal = pd.concat([pos, neg], axis=0)
+
+    # Shuffle lại
+    df_bal = df_bal.sample(frac=1.0, random_state=seed).reset_index(drop=True)
+    logger.info(
+        "[%s] Số patch sau cân bằng pos/neg: %d (ban đầu %d)",
+        split_name,
+        len(df_bal),
+        orig_n,
+    )
+    return df_bal
+
+
+# ============================================================
 #  HÀM TRAIN CHO 1 CỤM
 # ============================================================
 
@@ -78,63 +143,92 @@ def train_one_cluster(cluster_id: int, seed: int) -> None:
     # ----------------- load patch index -----------------
     idx_dir = PREP_ROOT / "patch_index"
     train_csv = idx_dir / f"cluster_{cluster_id:03d}_train.csv"
-    test_csv = idx_dir / f"cluster_{cluster_id:03d}_test.csv"  # dùng làm val/test
+    test_csv  = idx_dir / f"cluster_{cluster_id:03d}_test.csv"
 
-    if not train_csv.exists():
+    if (not train_csv.exists()) and (not test_csv.exists()):
         logger.error(
-            "Thiếu patch index TRAIN cho cluster %d: %s",
+            "KHÔNG tìm thấy patch index TRAIN/TEST cho cluster %d.\n"
+            "  train: %s\n  test : %s",
+            cluster_id,
+            train_csv.as_posix(),
+            test_csv.as_posix(),
+        )
+        raise FileNotFoundError(f"Missing both train/test csv for cluster {cluster_id}")
+
+    dfs = []
+    if train_csv.exists():
+        df_train_raw = pd.read_csv(train_csv)
+        dfs.append(df_train_raw)
+        logger.info(
+            "Đọc TRAIN patch_index: %s (n=%d)",
+            train_csv.as_posix(),
+            len(df_train_raw),
+        )
+    else:
+        logger.warning(
+            "Không tìm thấy patch index TRAIN cho cluster %d: %s",
             cluster_id,
             train_csv.as_posix(),
         )
-        raise FileNotFoundError(f"Missing train csv for cluster {cluster_id}")
 
-    df_train_full = pd.read_csv(train_csv)
-
-    # Ưu tiên dùng file _test.csv làm val/test nếu có
     if test_csv.exists():
+        df_test_raw = pd.read_csv(test_csv)
+        dfs.append(df_test_raw)
         logger.info(
-            "Dùng TEST làm tập validation cho cluster %d: %s",
-            cluster_id,
+            "Đọc TEST patch_index: %s (n=%d)",
             test_csv.as_posix(),
+            len(df_test_raw),
         )
-        df_val = pd.read_csv(test_csv)
-        df_train = df_train_full
     else:
-        # Không có _test.csv -> fallback tách từ train
         logger.warning(
-            "Không tìm thấy patch index TEST cho cluster %d (%s). "
-            "Tự chia 80%% train / 20%% val từ train.csv.",
+            "Không tìm thấy patch index TEST cho cluster %d: %s",
             cluster_id,
             test_csv.as_posix(),
         )
 
-        if len(df_train_full) < 10:
-            logger.warning(
-                "Số patch train quá ít (n=%d). Dùng chung train làm val.",
-                len(df_train_full),
-            )
-            df_train = df_train_full
-            df_val = df_train_full.copy()
-        else:
-            df_train, df_val = train_test_split(
-                df_train_full,
-                test_size=0.2,
-                random_state=seed,
-                stratify=(
-                    df_train_full["label"]
-                    if "label" in df_train_full.columns
-                    else None
-                ),
-            )
-            logger.info(
-                "Tự tách train/val: n_train=%d, n_val=%d",
-                len(df_train),
-                len(df_val),
-            )
+    df_full = pd.concat(dfs, axis=0, ignore_index=True)
+    logger.info(
+        "Kết hợp TRAIN + TEST (nếu có) thành FULL: n_full=%d",
+        len(df_full),
+    )
+
+    # ----------------- GIỚI HẠN SỐ PATCH TRÊN FULL (NẾU CẦN) -----------------
+    if MAX_PATCH_PER_CLUSTER is not None and len(df_full) > MAX_PATCH_PER_CLUSTER:
+        logger.info(
+            "[full] Giới hạn số patch FULL: %d -> %d (MAX_PATCH_PER_CLUSTER)",
+            len(df_full),
+            MAX_PATCH_PER_CLUSTER,
+        )
+        df_full = df_full.sample(n=MAX_PATCH_PER_CLUSTER, random_state=seed).reset_index(drop=True)
+
+    # ----------------- CHIA 80/20: train / val -----------------
+    if len(df_full) < 10:
+        logger.warning(
+            "Số patch FULL quá ít (n=%d). Dùng df_full làm cả train và val.",
+            len(df_full),
+        )
+        df_train_split = df_full
+        df_val_split   = df_full.copy()
+    else:
+        df_train_split, df_val_split = train_test_split(
+            df_full,
+            test_size=0.2,
+            random_state=seed,
+            stratify=(df_full["label"] if "label" in df_full.columns else None),
+        )
+        logger.info(
+            "Chia 80/20 từ FULL (sau khi limit nếu có): n_train=%d, n_val=%d",
+            len(df_train_split),
+            len(df_val_split),
+        )
+
+    # ---- CÂN BẰNG POS/NEG (KHÔNG GIỚI HẠN SIZE THÊM) ----
+    df_train = _balance_pos_neg(df_train_split, seed, logger, split_name="train")
+    df_val   = _balance_pos_neg(df_val_split,   seed, logger, split_name="val")
 
     # ----------------- dataset & dataloader -----------------
     ds_train = WildfirePatchDataset(df_train, augment=True)
-    ds_val = WildfirePatchDataset(df_val, augment=False)
+    ds_val   = WildfirePatchDataset(df_val,   augment=False)
 
     train_loader = DataLoader(
         ds_train,
@@ -152,7 +246,7 @@ def train_one_cluster(cluster_id: int, seed: int) -> None:
     )
 
     logger.info(
-        "Số patch: train=%d, val(test)=%d | batch_train=%d, batch_val=%d",
+        "Số patch: train=%d, val=%d | batch_train=%d, batch_val=%d",
         len(ds_train),
         len(ds_val),
         len(train_loader),
@@ -177,7 +271,7 @@ def train_one_cluster(cluster_id: int, seed: int) -> None:
     )
 
     result = trainer.fit(train_loader, val_loader)
-    logger.info("Best F1 val(test): %.4f", result.get("best_f1", -1.0))
+    logger.info("Best F1 val: %.4f", result.get("best_f1", -1.0))
 
     # Lưu best checkpoint
     if trainer.best_state is not None:

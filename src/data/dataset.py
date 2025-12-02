@@ -12,7 +12,7 @@ import rasterio
 import torch
 from torch.utils.data import Dataset
 
-from configs.config import PATCH_SIZE, N_BANDS  # thêm N_BANDS
+from configs.config import PATCH_SIZE, N_BANDS
 from src.data.transforms import normalize_raster_01, random_augment
 
 
@@ -62,10 +62,8 @@ class WildfirePatchDataset(Dataset):
         # Đảm bảo số kênh khớp N_BANDS
         c, h, w = arr.shape
         if c > N_BANDS:
-            # Cắt bớt kênh thừa (ví dụ dùng 22 band đầu tiên)
             arr = arr[:N_BANDS, :, :]
         elif c < N_BANDS:
-            # Pad thêm kênh 0 nếu thiếu
             pad_c = N_BANDS - c
             pad = np.zeros((pad_c, h, w), dtype=np.float32)
             arr = np.concatenate([arr, pad], axis=0)
@@ -129,11 +127,10 @@ class WildfirePatchDataset(Dataset):
         except Exception:
             y = 0.0
 
-        # Nếu label là NaN -> cho về 0
         if np.isnan(y):
             y = 0.0
 
-        # Nếu label kiểu 0/255 hoặc >0 là cháy, chuẩn hóa về {0,1}
+        # label > 0 → 1, else 0 (sync với build_patch_index)
         y = 1.0 if y > 0 else 0.0
 
         # ---- load snapshot & crop patch ----
@@ -144,7 +141,6 @@ class WildfirePatchDataset(Dataset):
         if self.augment:
             patch = random_augment(patch)
 
-        # Đảm bảo đúng dtype + sạch NaN/Inf lần nữa (phòng xa)
         patch = patch.astype(np.float32)
         patch = np.nan_to_num(patch, nan=0.0, posinf=0.0, neginf=0.0)
 

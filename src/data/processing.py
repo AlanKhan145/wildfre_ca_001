@@ -6,7 +6,7 @@ src/data/processing.py
 
 Chức năng:
 
-- Đọc event-split từ CSV event_cluster_train_test_split:
+- Đọc event-split từ CSV EVENT_CLUSTER_SPLIT_CSV:
     + Cột tối thiểu: event_key, cluster_id, split
     + Parse event_key thành (year, fire_id) hỗ trợ cả dạng:
         * "2018/fire_21688916"
@@ -15,7 +15,10 @@ Chức năng:
 
 - Sinh patch index cho từng cluster & split:
     + Mỗi dòng = 1 tâm patch hợp lệ (không vượt biên).
-    + label 0/1 theo band active_fire tại tâm.
+    + label 0/1 theo band "Active fire" tại tâm:
+          fire_bin = 1 nếu (value > 0 và finite), ngược lại 0.
+    + MỚI: BỎ QUA snapshot .tif nếu KHÔNG có pixel cháy nào
+           → tránh tình trạng patch_index toàn ảnh negative.
 
 - Hỗ trợ 2 kiểu dữ liệu trong event-split CSV:
     1) Có cột 'tif_relpath'  → RAW_ROOT / tif_relpath
@@ -39,13 +42,16 @@ import rasterio
 from configs.config import (
     RAW_ROOT,
     PREP_ROOT,
-    EVENT_CLUSTER_SPLIT_CSV, 
+    EVENT_CLUSTER_SPLIT_CSV,
     PATCH_SIZE,
-    BAND_FIRE,
+    BAND_FIRE,            # 0-based index (22) như Data Understanding
     NEG_PER_POS_PATCH,
     MAX_PATCH_PER_CLUSTER,
 )
 from src.utils.logger import setup_logger
+
+# Trong rasterio.read(), band index là 1-based → Active fire = BAND_FIRE + 1
+BAND_FIRE_1B: int = BAND_FIRE + 1
 
 
 # ============================================================
@@ -128,7 +134,9 @@ def load_event_split() -> pd.DataFrame:
     try:
         df["cluster_id"] = df["cluster_id"].astype(int)
     except Exception:
-        logger.warning("Không ép được cluster_id về int hoàn toàn, giữ nguyên kiểu dữ liệu ban đầu.")
+        logger.warning(
+            "Không ép được cluster_id về int hoàn toàn, giữ nguyên kiểu dữ liệu ban đầu."
+        )
 
     return df
 
@@ -286,7 +294,11 @@ def build_patch_index_for_cluster(
         - split
         - tif_path (absolute path)
         - row, col (tâm patch)
-        - label (0/1 theo band active_fire tại tâm)
+        - label (0/1 theo band Active fire tại tâm)
+
+    MỚI:
+        - BỎ QUA mọi snapshot .tif mà BAND_FIRE không có pixel > 0
+          → tránh trường hợp cluster toàn patch negative.
     """
     logger = setup_logger("patch_index", PREP_ROOT / "logs", "patch_index.log")
 
@@ -333,13 +345,46 @@ def build_patch_index_for_cluster(
 
             with rasterio.open(tif_path) as ds:
                 h, w = ds.height, ds.width
-                fire = ds.read(BAND_FIRE).astype(np.float32)
+
+                # Đảm bảo có band Active fire
+                if ds.count < BAND_FIRE_1B:
+                    logger.warning(
+                        "[cluster %d | %s] %s thiếu band fire=%d → SKIP snapshot.",
+                        cluster_id,
+                        split,
+                        tif_path.as_posix(),
+                        BAND_FIRE,
+                    )
+                    continue
+
+                # Đọc band Active fire (1-based index)
+                fire_raw = ds.read(BAND_FIRE_1B).astype(np.float32)
+
+            # Nhị phân hóa giống Data Understanding:
+            #   fire_bin = 1 nếu (finite & > 0), else 0
+            fire_bin = np.where(
+                np.isfinite(fire_raw) & (fire_raw > 0),
+                1,
+                0,
+            ).astype(np.uint8)
+
+            # --- Nếu snapshot không có pixel cháy nào thì bỏ luôn ---
+            if fire_bin.sum() == 0:
+                logger.info(
+                    "[cluster %d | %s] Snapshot %s không có pixel cháy (band=%d) → SKIP.",
+                    cluster_id,
+                    split,
+                    tif_path.as_posix(),
+                    BAND_FIRE,
+                )
+                continue
 
             rr, cc = _iter_patch_centers(h, w, PATCH_SIZE)
             if rr.size == 0:
                 continue
 
-            labels = (fire[rr, cc] > 0).astype(np.int64)
+            # Label theo giá trị binary tại tâm
+            labels = fire_bin[rr, cc].astype(np.int64)
 
             df_idx = pd.DataFrame(
                 {
@@ -357,15 +402,37 @@ def build_patch_index_for_cluster(
             rows_all.append(df_idx)
 
     if not rows_all:
-        logger.warning("Không tạo được patch index cho cluster %d split %s", cluster_id, split)
+        logger.warning(
+            "Không tạo được patch index (hoặc tất cả snapshot không có cháy) cho cluster %d split %s",
+            cluster_id,
+            split,
+        )
         return pd.DataFrame()
 
     df_idx = pd.concat(rows_all, ignore_index=True)
 
-    # ================== OPTIONAL: xử lý imbalance ==================
+    # Thống kê trước sampling
+    n_pos_total = int((df_idx["label"] == 1).sum())
+    n_neg_total = int((df_idx["label"] == 0).sum())
+    logger.info(
+        "[cluster %d | %s] Tổng patch trước sampling: pos=%d, neg=%d",
+        cluster_id,
+        split,
+        n_pos_total,
+        n_neg_total,
+    )
 
-    # undersample negative để giảm lệch lớp
-    if NEG_PER_POS_PATCH is not None:
+    if n_pos_total == 0:
+        logger.warning(
+            "[cluster %d | %s] Sau khi bỏ snapshot all-neg vẫn không có patch dương nào → trả về DataFrame rỗng.",
+            cluster_id,
+            split,
+        )
+        return pd.DataFrame()
+
+    # ================== OPTIONAL: xử lý imbalance ==================
+    # Chỉ áp dụng trên split='train' để giữ phân bố thật của test
+    if (split == "train") and (NEG_PER_POS_PATCH is not None):
         pos_mask = df_idx["label"] == 1
         neg_mask = ~pos_mask
         n_pos = pos_mask.sum()
@@ -375,16 +442,46 @@ def build_patch_index_for_cluster(
             n_neg_keep = int(n_pos * NEG_PER_POS_PATCH)
             n_neg_keep = min(n_neg_keep, n_neg)
 
+            logger.info(
+                "[cluster %d | %s] Sampling neg theo tỉ lệ NEG_PER_POS_PATCH=%.2f: giữ %d / %d neg",
+                cluster_id,
+                split,
+                NEG_PER_POS_PATCH,
+                n_neg_keep,
+                n_neg,
+            )
+
             neg_idx = df_idx[neg_mask].sample(
                 n=n_neg_keep,
                 random_state=42,
             )
             df_idx = pd.concat([df_idx[pos_mask], neg_idx], ignore_index=True)
 
-    # giới hạn tổng patch / cluster (nếu cần)
+    # Giới hạn tổng patch / cluster (nếu cần)
     if (MAX_PATCH_PER_CLUSTER is not None) and (len(df_idx) > MAX_PATCH_PER_CLUSTER):
+        logger.info(
+            "[cluster %d | %s] Giới hạn MAX_PATCH_PER_CLUSTER=%d: từ %d → %d",
+            cluster_id,
+            split,
+            MAX_PATCH_PER_CLUSTER,
+            len(df_idx),
+            MAX_PATCH_PER_CLUSTER,
+        )
         df_idx = df_idx.sample(n=MAX_PATCH_PER_CLUSTER, random_state=42)
 
-    # shuffle
+    # Shuffle
     df_idx = df_idx.sample(frac=1.0, random_state=42).reset_index(drop=True)
+
+    # Log lại tỉ lệ cuối cùng
+    n_pos_final = int((df_idx["label"] == 1).sum())
+    n_neg_final = int((df_idx["label"] == 0).sum())
+    logger.info(
+        "[cluster %d | %s] Patch index FINAL: n=%d (pos=%d, neg=%d)",
+        cluster_id,
+        split,
+        len(df_idx),
+        n_pos_final,
+        n_neg_final,
+    )
+
     return df_idx

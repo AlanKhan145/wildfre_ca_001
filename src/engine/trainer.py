@@ -93,7 +93,14 @@ class Trainer:
 
     # ---------------------------------------------------------------
     def evaluate(self, loader: DataLoader, epoch: int) -> Dict[str, float]:
+        """
+        Tính loss + các metric (F1, precision, recall, ...) trên tập validation.
+        Có grid-search threshold để lấy F1 tốt nhất.
+        """
         self.model.eval()
+        total_loss = 0.0
+        n_samples = 0
+
         all_true = []
         all_score = []
 
@@ -103,13 +110,25 @@ class Trainer:
                 y = y.to(DEVICE)
 
                 logits = self.model(x)
-                score = torch.sigmoid(logits)
+                loss = self.loss_fn(logits, y)
 
+                if torch.isnan(loss):
+                    if self.logger:
+                        self.logger.warning(
+                            "NaN loss (val) ở epoch %d, skip batch", epoch
+                        )
+                    continue
+
+                bs = x.size(0)
+                total_loss += float(loss.item()) * bs
+                n_samples += bs
+
+                score = torch.sigmoid(logits)
                 all_true.append(y.cpu().numpy())
                 all_score.append(score.cpu().numpy())
 
-        if not all_true:
-            return {"loss": float("nan"), "f1": 0.0}
+        if n_samples == 0 or not all_true:
+            return {"loss": float("nan"), "f1": 0.0, "threshold": 0.5}
 
         y_true = np.concatenate(all_true, axis=0)
         y_score = np.concatenate(all_score, axis=0)
@@ -125,6 +144,7 @@ class Trainer:
 
         metrics = calculate_binary_metrics(y_true, y_score, threshold=best_thr)
         metrics["threshold"] = best_thr
+        metrics["loss"] = total_loss / n_samples
         return metrics
 
     # ---------------------------------------------------------------
@@ -139,21 +159,27 @@ class Trainer:
 
             if self.logger:
                 self.logger.info(
-                    "Epoch %03d | Train loss: %.4f F1: %.4f | Val F1: %.4f (thr=%.2f)",
+                    "Epoch %03d | "
+                    "Train loss: %.4f F1: %.4f | "
+                    "Val loss: %.4f F1: %.4f (thr=%.2f)",
                     epoch,
-                    train_metrics["loss"],
-                    train_metrics["f1"],
-                    val_metrics["f1"],
-                    val_metrics["threshold"],
+                    train_metrics.get("loss", float("nan")),
+                    train_metrics.get("f1", 0.0),
+                    val_metrics.get("loss", float("nan")),
+                    val_metrics.get("f1", 0.0),
+                    val_metrics.get("threshold", 0.5),
                 )
 
-            # LR scheduler (nếu có)
+            # LR scheduler (nếu có) – dùng loss val
             if self.scheduler is not None:
-                self.scheduler.step(val_metrics["loss"])
+                val_loss = val_metrics.get("loss", float("nan"))
+                if not np.isnan(val_loss):
+                    self.scheduler.step(val_loss)
 
             # Early stopping theo F1 val
-            if val_metrics["f1"] > self.best_f1:
-                self.best_f1 = val_metrics["f1"]
+            val_f1 = val_metrics.get("f1", 0.0)
+            if val_f1 > self.best_f1:
+                self.best_f1 = val_f1
                 self.no_improve_epochs = 0
                 self.best_state = {
                     "model": self.model.state_dict(),
@@ -167,7 +193,8 @@ class Trainer:
             if self.no_improve_epochs >= self.cfg.patience:
                 if self.logger:
                     self.logger.info(
-                        "Early stopping sau %d epoch không cải thiện.", self.cfg.patience
+                        "Early stopping sau %d epoch không cải thiện.",
+                        self.cfg.patience,
                     )
                 break
 
